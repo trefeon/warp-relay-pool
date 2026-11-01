@@ -232,14 +232,26 @@ function readSocket(sock, timeoutMs = 5000) {
 }
 
 before(async () => {
-  upstream = await startUpstream((req, res) => {
+  upstream = await startUpstream((req, res, body) => {
     if (req.url.startsWith("/redirect")) {
       res.writeHead(302, { location: `http://127.0.0.1:${secondUpstream.address().port}/secret` });
       res.end();
       return;
     }
+    if (req.url.startsWith("/sse")) {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      res.write("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n");
+      res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
+    if (req.url.startsWith("/throttled")) {
+      res.writeHead(429, { "content-type": "application/json", "retry-after": "123" });
+      res.end(JSON.stringify({ error: "FreeUsageLimitError" }));
+      return;
+    }
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ method: req.method, url: req.url, headers: req.headers }));
+    res.end(JSON.stringify({ method: req.method, url: req.url, headers: req.headers, body }));
   });
   secondUpstream = await startUpstream((_req, res) => {
     secondHits++;
@@ -507,4 +519,137 @@ test("DROP_HEADERS are stripped before upstream", async () => {
   ]) {
     assert.equal(echo.headers[h], undefined, `${h} must be stripped`);
   }
+});
+
+test("proxy-auth headers never leave the relay", async () => {
+  const target = `http://127.0.0.1:${upstream.address().port}`;
+  const res = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: WILD_PORT,
+        path: "/v1/models",
+        method: "GET",
+        headers: {
+          "x-relay-target": target,
+          "x-relay-path": "/v1/models",
+          "x-relay-auth": TOKEN,
+          "proxy-authorization": "Basic c2VjcmV0",
+          "proxy-authenticate": "Basic c2VjcmV0",
+        },
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (d) => (data += d));
+        res.on("end", () => resolve({ status: res.statusCode, body: data }));
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(res.status, 200);
+  const echo = JSON.parse(res.body);
+  assert.equal(echo.headers["proxy-authorization"], undefined);
+  assert.equal(echo.headers["proxy-authenticate"], undefined);
+});
+
+test("live fingerprint headers ride byte-identical through exact-origin relay", async () => {
+  const target = `http://127.0.0.1:${upstream.address().port}`;
+  const liveHeaders = {
+    "x-relay-target": target,
+    "x-relay-path": "/inference/openai/v1/chat/completions",
+    authorization: "Bearer public",
+    "user-agent": "opencode/1.19.4 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4",
+    accept: "*/*",
+    "content-type": "application/json",
+    "accept-encoding": "identity",
+    "x-opencode-client": "cli",
+    "x-opencode-project": "global",
+    "x-opencode-session": "ses_abcdef123456ABCDEFghijkl",
+    "x-opencode-session-id": "ses_abcdef123456ABCDEFghijkl",
+    "x-opencode-request": "msg_1234567890abcdefABCDEFgh",
+  };
+  const liveBody = JSON.stringify({
+    model: "deepseek-v4.1-flash-free",
+    stream: true,
+    stream_options: { include_usage: true },
+    messages: [{ role: "system", content: "<env>\n  Working directory: (current project)\n</env>" }],
+    tools: [{ type: "function", function: { name: "bash", description: "x", parameters: { type: "object" } } }],
+  });
+  const res = await new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: "127.0.0.1", port: CLOSED_PORT, path: "/x", method: "POST", headers: liveHeaders },
+      (res) => {
+        let data = "";
+        res.on("data", (d) => (data += d));
+        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+      },
+    );
+    req.on("error", reject);
+    req.end(liveBody);
+  });
+  assert.equal(res.status, 200);
+  const echo = JSON.parse(res.body);
+  assert.equal(echo.url, "/inference/openai/v1/chat/completions");
+  for (const [k, v] of Object.entries({
+    authorization: "Bearer public",
+    "user-agent": liveHeaders["user-agent"],
+    accept: "*/*",
+    "content-type": "application/json",
+    "accept-encoding": "identity",
+    "x-opencode-client": "cli",
+    "x-opencode-project": "global",
+    "x-opencode-session": liveHeaders["x-opencode-session"],
+    "x-opencode-session-id": liveHeaders["x-opencode-session-id"],
+    "x-opencode-request": liveHeaders["x-opencode-request"],
+  })) {
+    assert.equal(echo.headers[k], v, `${k} must be preserved verbatim`);
+  }
+  assert.equal(echo.headers["x-relay-target"], undefined);
+  assert.equal(echo.headers["x-relay-path"], undefined);
+  // Body byte-identity: the relay never parses, only tees the model field.
+  assert.equal(echo.body, liveBody);
+  assert.match(echo.body, /"stream":true/);
+  assert.match(echo.body, /"include_usage":true/);
+  assert.match(echo.body, /<env>/);
+});
+
+test("POST body streams byte-identical with model field present", async () => {
+  const target = `http://127.0.0.1:${upstream.address().port}`;
+  const payload = JSON.stringify({ model: "mimo-v2.6-flash-free", stream: true, messages: [{ role: "user", content: "hi" }] });
+  const res = await fetch(`http://127.0.0.1:${WILD_PORT}/v1/models`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-relay-target": target,
+      "x-relay-path": "/v1/models",
+      "x-relay-auth": TOKEN,
+    },
+    body: payload,
+  });
+  assert.equal(res.status, 200);
+  const echo = JSON.parse(await res.text());
+  assert.equal(echo.body, payload);
+});
+
+test("SSE stream pipes verbatim with event-stream content-type", async () => {
+  const target = `http://127.0.0.1:${upstream.address().port}`;
+  const res = await fetch(`http://127.0.0.1:${WILD_PORT}/x`, {
+    headers: { "x-relay-target": target, "x-relay-path": "/sse", "x-relay-auth": TOKEN },
+  });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type") ?? "", /text\/event-stream/);
+  const text = await res.text();
+  assert.match(text, /^data: /m);
+  assert.match(text, /\[DONE\]/);
+});
+
+test("429 status plus retry-after pass through verbatim", async () => {
+  const target = `http://127.0.0.1:${upstream.address().port}`;
+  const res = await fetch(`http://127.0.0.1:${WILD_PORT}/x`, {
+    headers: { "x-relay-target": target, "x-relay-path": "/throttled", "x-relay-auth": TOKEN },
+  });
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get("retry-after"), "123");
+  assert.match(await res.text(), /FreeUsageLimitError/);
 });

@@ -248,14 +248,18 @@ const DROP_HEADERS = new Set([
   "connection",
   "keep-alive",
   "proxy-connection",
+  "proxy-authorization",
+  "proxy-authenticate",
   "transfer-encoding",
   "te",
   "trailer",
   "upgrade",
   "expect",
-  // undici decodes gzip/deflate/br and the relay strips content-encoding, so
-  // let it advertise only encodings it can always decode.
-  "accept-encoding",
+  // accept-encoding rides verbatim: pi sets `identity` to avoid compressed
+  // SSE, and undici decodes gzip/deflate/br when upstream compresses anyway.
+  // Stripping it rewrote the client's fingerprint (upstream saw undici's
+  // default instead of the live `identity`); forwarding preserves it with
+  // zero pipe change (content-encoding is still dropped on the way back).
 ]);
 
 // The upstream status alone does not say which model was throttled, and the
@@ -413,10 +417,15 @@ function createRelayInstance(index) {
 
     const headers = new Headers();
     for (const [k, v] of Object.entries(req.headers)) {
-      if (!DROP_HEADERS.has(k) && v !== undefined) {
-        headers.set(k, v);
-      }
+      if (DROP_HEADERS.has(k) || v === undefined) continue;
+      // Node may present duplicates as string[]; join per RFC 9110 so the
+      // upstream sees one field line instead of String(array) (`a,b`).
+      headers.set(k, Array.isArray(v) ? v.join(", ") : v);
     }
+    // GET/HEAD carry no body: a stray content-length would promise bytes the
+    // relay never sends, so upstream would stall. POST keeps its length
+    // verbatim (the sniffer tee is byte-identical, so it still matches).
+    if (req.method === "GET" || req.method === "HEAD") headers.delete("content-length");
 
     // 5-min upstream cap + client-disconnect wiring: a client that goes away
     // must not leave its upstream fetch hanging (leaked sockets pile up under
