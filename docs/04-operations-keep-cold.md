@@ -38,6 +38,17 @@ node keep-cold.mjs --help             # usage (unknown flags exit 2)
 
 When investigating pool-wide throttling or clearing sticky rate limits,
 `--fresh-ip-sweep` runs a deliberate full-pool re-key and verification pass:
+> **Rate-limit hazard.** A full-pool sweep spends `COUNT` WARP registrations
+> back to back inside Cloudflare’s registration window and is answered
+> `Cloudflare API registration attempt 1/5 failed (likely rate-limited)`; a
+> profile written in that window can come up without a working tunnel. Prefer
+> the per-relay tolerance path (tier-1/tier-2 on suspects only) for routine
+> cooling, and run a full sweep per relay with pauses when prefixes really
+> need to change.
+
+> A reset is only finished when the tunnel is: verify the handshake
+> (`wg show wg0 latest-handshakes`), not the `/64` prefix — see the companion
+> `keep-cold` change.
 
 1. **Preflight:** Inspects every container for `/etc/wireguard/wg0.conf` and
    records its baseline egress IP before mutating anything. If any container is
