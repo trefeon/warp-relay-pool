@@ -1098,6 +1098,31 @@ async function freshIpSweep() {
  const wgCount = [...rekeyable.values()].filter(Boolean).length;
  log(`preflight passed: ${COUNT}/${COUNT} relays report an egress IP (${wgCount} WireGuard, ${COUNT - wgCount} MASQUE/restart-only)`);
 
+ // [pi-fix] A tier-2 reset only counts if the tunnel actually comes back.
+ // The old check treated "egress prefix unchanged" as failure and "prefix
+ // changed" as proof of health; both are wrong. A fresh registration can keep
+ // the same /64 and serve fine, and a changed /64 can belong to a profile that
+ // never handshakes (seen when the registration API rate-limits a full sweep).
+ async function wgHandshakeOk(index) {
+  try {
+   const out = await docker(["exec", containerName(index), "wg", "show", "wg0", "latest-handshakes"], 30_000);
+   return String(out).trim().split("\n").some((line) => Number(line.trim().split(/\s+/).pop()) > 0);
+  } catch {
+   return false;
+  }
+ }
+
+ // [pi-fix] Last-resort repair when a tier-2 reset left no working tunnel: drop
+ // the volume so the node registers a brand-new device, then start it again. A
+ // restart alone cannot repair a partial profile.
+ async function reProvisionRelay(index) {
+  const service = `warp-${index}`;
+  const volume = `warp-relay-pool_warp-data-${index}`;
+  await docker(["compose", "rm", "-sf", service], 120_000).catch(() => "");
+  await docker(["volume", "rm", volume], 60_000).catch(() => "");
+  await docker(["compose", "up", "-d", service], 300_000).catch(() => "");
+ }
+
  // ── Phase 2: Serial Full-Reset + IP verification + Probe ──
  const cleanRelays = [];
  const throttledRelays = [];
@@ -1120,22 +1145,40 @@ async function freshIpSweep() {
    return started;
   });
 
-  // Poll for a fresh /64
+  // [pi-fix] Poll for a WORKING tunnel, not for a changed prefix: an egress IP
+  // plus a live WireGuard handshake is the success criterion; a new /64 is a
+  // bonus, not a requirement.
   const deadline = Date.now() + READY_TIMEOUT_MS;
   const oldPrefix = egressPrefix(oldIp);
   let newIp = null;
-  while (Date.now() < deadline) {
-   newIp = await getEgressIp(index);
-   if (newIp && egressPrefix(newIp) !== oldPrefix) break;
-   await sleep(3000);
-  }
+  let handshook = false;
+  let prefixChanged = false;
+  const settle = async (until) => {
+   while (Date.now() < until) {
+    newIp = await getEgressIp(index);
+    // [pi-fix] MASQUE nodes have no wg0 to handshake: an egress IP is all we can
+    // ask of them, and re-provisioning one would destroy its registration.
+    handshook = rekeyable.get(index) ? await wgHandshakeOk(index) : true;
+    if (newIp && handshook) {
+     prefixChanged = egressPrefix(newIp) !== oldPrefix;
+     return true;
+    }
+    await sleep(3000);
+   }
+   return false;
+  };
 
-  if (!newIp || egressPrefix(newIp) === oldPrefix) {
-   log(`#${index} fresh IP verification failed (same IP or not ready)`);
-   failedRotations.push(index);
-   continue;
+  if (!(await settle(deadline))) {
+   // [pi-fix] Escalate once: a partial profile cannot be repaired by a restart.
+   log(`#${index} tunnel did not come up (no handshake) — re-provisioning ${container}`);
+   await reProvisionRelay(index);
+   if (!(await settle(Date.now() + READY_TIMEOUT_MS))) {
+    log(`#${index} fresh IP verification failed (tunnel down after re-provision)`);
+    failedRotations.push(index);
+    continue;
+   }
   }
-  log(`#${index} fresh IP verified (changed from previous egress)`);
+  log(`#${index} tunnel up, egress ${newIp}${prefixChanged ? " (new /64)" : " (same /64, tunnel verified)"}`);
 
   patchRelay(state, index, { lastRotate: at, consecutiveFailures: 0, dirty: false, pendingVerify: false });
 
@@ -1154,6 +1197,11 @@ async function freshIpSweep() {
 
  // ── Phase 3: Summary and Exit ──
  log(`fresh-IP sweep complete: ${cleanRelays.length}/${COUNT} clean, ${throttledRelays.length}/${COUNT} throttled, ${failedRotations.length} failed verification`);
+ if (failedRotations.length > 0) {
+  // [pi-fix] A pool that lost relays must not look like success to systemd/logwatch.
+  log(`degraded: relay(s) ${failedRotations.join(",")} have no working tunnel — exiting non-zero`);
+  return false;
+ }
  if (cleanRelays.length > 0) {
   log(`success: ${cleanRelays.length} relay(s) cleared rate limits on ${FRESH_IP_MODEL}`);
   return true;
@@ -2141,6 +2189,24 @@ async function pass() {
   if (seen < GLOBAL_QUOTA_GUARD && history < GLOBAL_QUOTA_GUARD) continue;
   quotaCapped.add(model);
   log(`${model} throttled on ${Math.min(Math.max(seen, history), COUNT)}/${COUNT} relays — upstream quota, skipping rotation for it this pass (fp=${PROBE_FINGERPRINT})`);
+ }
+ // [pi-fix] A free-tier gate rejection answers every egress with the SAME
+ // retry-after; genuine per-egress quota differs between egresses. Identical
+ // values from different egresses mean the probe shape was refused, not that
+ // the pool is exhausted — rotating on that would burn healthy identities.
+ const retryAfterByModel = new Map();
+ for (const row of all) {
+  if (row.status !== 429) continue;
+  if (!retryAfterByModel.has(row.model)) retryAfterByModel.set(row.model, { n: 0, values: new Set() });
+  const acc = retryAfterByModel.get(row.model);
+  acc.n += 1;
+  acc.values.add(String(row.retryAfter ?? ""));
+ }
+ for (const [model, acc] of retryAfterByModel) {
+  if (quotaCapped.has(model)) continue;
+  if (acc.n < 3 || acc.values.size !== 1 || acc.values.has("")) continue;
+  quotaCapped.add(model);
+  log(`${model}: ${acc.n} relay(s) answered 429 with an identical retry-after — probe refused by the upstream gate, not per-egress quota; skipping rotation this pass (fp=${PROBE_FINGERPRINT})`);
  }
  const serverErrCapped = new Set();
  for (const [model, n] of observedSe) {
