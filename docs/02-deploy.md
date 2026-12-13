@@ -95,13 +95,34 @@ pool needs >500 MiB, so do not pick it on a 512 MB VPS.
 Topology is fixed by the generator: bridge `10.244.0.0/16`, relay app at
 `10.244.0.100`, `tunnel-N → http://10.244.0.100:300N` (tunnels mode only),
 `warp-N` on `:1080` (raw proxy on host `<10800+N>`; loopback by default).
-Host binds default to loopback; override with `WARP_BIND=<addr>` (SOCKS
-family) and `INGRESS_BIND=<addr>` (relay router, mesh mode only — tunnels
-mode does not host-publish the router at all). The wizard sets
+`WARP_BIND` (the raw SOCKS family) defaults to `127.0.0.1`;
+`INGRESS_BIND` (relay router, mesh mode only — tunnels mode does not
+host-publish the router at all) defaults to `0.0.0.0`. Override either with
+`<NAME>=<addr>`. The wizard sets
 `INGRESS_BIND` to the VPS Tailscale IP automatically. Binds are IPv4 only;
 an interface-specific `WARP_BIND` (not `127.0.0.1`/`0.0.0.0`) needs
 `SOCKS_HOST=<addr>` for keep-cold's probes (`get-status.sh` reads the bind
 from the compose file itself).
+
+### Windows / WSL2 hosts
+
+A WSL2 distribution forwards a published port to the Windows host only for
+listeners bound to `0.0.0.0` (or the distribution’s own address); a
+`127.0.0.1` bind exists inside the distribution and nowhere else. With
+loopback binds the relays answer inside WSL and every relay URL is
+`ECONNREFUSED` from Windows, so a pool can look deployed while the client
+quietly falls back to its direct upstream.
+
+```bash
+INGRESS_BIND=0.0.0.0 WARP_BIND=0.0.0.0 ./generate-compose.sh 10
+netstat -ano | findstr :3101        # from Windows: expect 0.0.0.0:3101
+curl -s http://127.0.0.1:3101/      # from Windows: Relay #N OK
+```
+
+`0.0.0.0` inside WSL means "the Windows host and other WSL processes"; it is
+not LAN exposure by itself, because the distribution sits behind WSL NAT. The
+relay router is unauthenticated, so keep it behind Windows Firewall or an
+isolated network.
 `WARP_HOST_N` / `WARP_PORT_N` env overrides exist in `server.mjs` but the
 default naming needs no configuration.
 
