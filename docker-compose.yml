@@ -53,7 +53,7 @@ services:
       - net.ipv6.conf.all.forwarding=1
     environment:
       - ALLOW_NO_AUTH=1
-      - ENDPOINT_IP=162.159.193.1:2408
+      - ENDPOINT_IP=162.159.192.2:2408
     volumes:
       - warp-data-2:/etc/wireguard
     mem_limit: 32M
@@ -203,7 +203,7 @@ services:
       - net.ipv6.conf.all.forwarding=1
     environment:
       - ALLOW_NO_AUTH=1
-      - ENDPOINT_IP=162.159.192.2:2408
+      - ENDPOINT_IP=162.159.192.3:2408
     volumes:
       - warp-data-8:/etc/wireguard
     mem_limit: 32M
@@ -228,7 +228,7 @@ services:
       - net.ipv6.conf.all.forwarding=1
     environment:
       - ALLOW_NO_AUTH=1
-      - ENDPOINT_IP=162.159.193.2:2408
+      - ENDPOINT_IP=162.159.195.2:2408
     volumes:
       - warp-data-9:/etc/wireguard
     mem_limit: 32M
@@ -253,7 +253,7 @@ services:
       - net.ipv6.conf.all.forwarding=1
     environment:
       - ALLOW_NO_AUTH=1
-      - ENDPOINT_IP=162.159.195.2:2408
+      - ENDPOINT_IP=162.159.195.3:2408
     volumes:
       - warp-data-10:/etc/wireguard
     mem_limit: 32M
