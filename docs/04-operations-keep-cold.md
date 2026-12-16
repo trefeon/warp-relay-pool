@@ -39,22 +39,36 @@ node keep-cold.mjs --help             # usage (unknown flags exit 2)
 When investigating pool-wide throttling or clearing sticky rate limits,
 `--fresh-ip-sweep` runs a deliberate full-pool re-key and verification pass:
 
-1. **Preflight:** Inspects every container for `/etc/wireguard/wg0.conf` and
-   records its baseline egress IP before mutating anything. If any container is
-   missing configuration or unreachable, the sweep aborts immediately with zero
-   mutations.
-2. **Serial full reset:** Deletes `/etc/wireguard/wg0.conf` in the container and
-   triggers a restart. Operations are strictly serialised and spaced by
-   `ROTATE_SPACING_MS` (at least 4 s) to prevent host I/O saturation and
-   avoid Cloudflare registration rate limits.
-3. **Verification:** Polls each container after restart until `warp=on` and
-   verifies that its egress IP has demonstrably changed from the preflight address.
+> **Rate-limit hazard.** A full-pool sweep spends `COUNT` WARP registrations
+> back to back inside Cloudflare's registration window and can hit
+> `Cloudflare API registration attempt 1/5 failed (likely rate-limited)`; a
+> profile written in that window can come up without a working tunnel. Prefer
+> the per-relay tolerance path (tier-1/tier-2 on suspects only) for routine
+> cooling, and run a full sweep per relay with pauses when prefixes really
+> need to change.
+
+1. **Preflight:** Inspects every container for `/etc/wireguard/wg0.conf`
+   (classifying each as WireGuard-rekeyable or MASQUE/restart-only) and records
+   its baseline egress IP before mutating anything. If any container cannot
+   report an egress IP, the sweep aborts immediately with zero mutations.
+2. **Serial full reset:** On WireGuard nodes, deletes `/etc/wireguard/wg0.conf`
+   and triggers a restart; on MASQUE/restart-only nodes, runs a plain restart
+   without touching the device config. Operations are serialised and spaced by
+   `ROTATE_SPACING_MS` (at least 4 s).
+3. **Tunnel verification & escalation:** Polls each container until `warp=on`
+   and, for WireGuard nodes, a live WireGuard handshake
+   (`wg show wg0 latest-handshakes`) — an unchanged `/64` with a live tunnel
+   is accepted rather than treated as failure. If a WireGuard node fails to
+   bring a tunnel up within `READY_TIMEOUT_MS`, it escalates once to a volume
+   re-provision (`compose rm -sf` → `volume rm` → `compose up -d`, failing
+   closed unless `/etc/wireguard` is backed by a named `warp-data-N` volume).
+   MASQUE nodes are never re-provisioned.
 4. **Probing:** Probes the target model (`FRESH_IP_MODEL`, default `PROBE_MODELS[0]`)
-   through each refreshed egress.
-5. **Termination:** Bounded to exactly 1 full reset per relay. Stops with exit 0
-   if at least one relay clears rate limits and answers cleanly. If throttles on
-   the fresh IPs reach or exceed `GLOBAL_QUOTA_GUARD`, it halts and exits 1,
-   confirming global upstream quota exhaustion and preventing futile re-registration loops.
+   through each verified egress.
+5. **Termination:** Exits `1` (degraded) if any relay is left without a
+   working tunnel. Otherwise exits `0` if at least one relay clears rate limits
+   and answers cleanly, or `1` when throttles reach `GLOBAL_QUOTA_GUARD` or no
+   relay answers clean.
 
 ### On-demand reset until clean (`--reset-until-clean`)
 

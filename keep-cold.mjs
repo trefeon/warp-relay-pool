@@ -1098,6 +1098,100 @@ async function freshIpSweep() {
  const wgCount = [...rekeyable.values()].filter(Boolean).length;
  log(`preflight passed: ${COUNT}/${COUNT} relays report an egress IP (${wgCount} WireGuard, ${COUNT - wgCount} MASQUE/restart-only)`);
 
+ // A tier-2 reset only counts if the tunnel actually comes back. Treating
+ // "egress prefix unchanged" as failure and "prefix changed" as health fails in
+ // both directions: a fresh registration can keep the same /64 and serve fine,
+ // while a changed /64 can belong to a profile that never handshakes (seen when
+ // Cloudflare's registration API rate-limits a full sweep).
+ async function wgHandshakeOk(index) {
+  try {
+   const out = await docker(["exec", containerName(index), "wg", "show", "wg0", "latest-handshakes"], 30_000);
+   return String(out)
+    .trim()
+    .split("\n")
+    .some((line) => {
+     const parts = line.trim().split(/\s+/);
+     return parts.length >= 2 && /^\d+$/.test(parts[1]) && Number(parts[1]) > 0;
+    });
+  } catch {
+   return false;
+  }
+ }
+
+ // Last-resort repair when a WireGuard tier-2 reset left no working tunnel:
+ // inspect the container to confirm it owns a named warp-data-N volume, drop
+ // that volume so the node registers a brand-new device, and start it again.
+ // Fails closed if the container is not backed by a warp-data-N volume.
+ async function reProvisionRelay(index) {
+  const container = containerName(index);
+  const expectedService = `warp-${index}`;
+  const expectedVolSuffix = `warp-data-${index}`;
+  let inspectOut;
+  try {
+   inspectOut = await docker([
+    "inspect",
+    "--format",
+    '{{index .Config.Labels "com.docker.compose.project"}}\t{{index .Config.Labels "com.docker.compose.service"}}\t{{index .Config.Labels "com.docker.compose.project.working_dir"}}\t{{index .Config.Labels "com.docker.compose.project.config_files"}}\t{{range .Mounts}}{{if eq .Destination "/etc/wireguard"}}{{.Type}}:{{.Name}}{{end}}{{end}}',
+    container,
+   ], 30_000);
+  } catch (e) {
+   log(`#${index} re-provision refused: unable to inspect ${container} (${shortReason(e)})`);
+   return false;
+  }
+
+  const [projectRaw = "", serviceRaw = "", workingDirRaw = "", configFiles = "", mount = ""] = String(inspectOut).trimEnd().split("\t");
+  const project = projectRaw.trim();
+  const service = serviceRaw.trim();
+  const workingDir = workingDirRaw.trim();
+  if (!project || service !== expectedService) {
+   log(`#${index} re-provision refused: missing or unexpected compose labels (project='${project}', service='${service}') for ${container}`);
+   return false;
+  }
+  const mountMatch = mount.trim().match(/^volume:(.+)$/);
+  const volume = mountMatch ? mountMatch[1].trim() : "";
+  if (!volume || (volume !== expectedVolSuffix && !volume.endsWith(`_${expectedVolSuffix}`))) {
+   log(`#${index} re-provision refused: /etc/wireguard on ${container} is not a ${expectedVolSuffix} volume (${mount.trim() || "none"})`);
+   return false;
+  }
+
+  const composeArgs = ["compose", "-p", project];
+  if (workingDir) composeArgs.push("--project-directory", workingDir);
+  for (const cf of configFiles.split(",").map((s) => s.trim()).filter(Boolean)) {
+   composeArgs.push("-f", cf);
+  }
+
+  let removed = false;
+  try {
+   await docker([...composeArgs, "rm", "-sf", service], 120_000);
+   removed = true;
+  } catch (e) {
+   log(`#${index} re-provision failed removing ${service}: ${shortReason(e)}`);
+   return false;
+  }
+
+  try {
+   await docker(["volume", "rm", volume], 60_000);
+  } catch (e) {
+   log(`#${index} re-provision failed removing volume ${volume}: ${shortReason(e)}`);
+   if (removed) {
+    // Container was already removed; recreate it so the pool is not left missing a node.
+    await docker([...composeArgs, "up", "-d", service], 300_000).catch((upErr) => {
+     log(`#${index} re-provision recovery up -d failed for ${service}: ${shortReason(upErr)}`);
+    });
+   }
+   return false;
+  }
+
+  try {
+   await docker([...composeArgs, "up", "-d", service], 300_000);
+  } catch (e) {
+   log(`#${index} re-provision failed starting ${service}: ${shortReason(e)}`);
+   return false;
+  }
+  saveTier2State(index, now());
+  return true;
+ }
+
  // ── Phase 2: Serial Full-Reset + IP verification + Probe ──
  const cleanRelays = [];
  const throttledRelays = [];
@@ -1106,7 +1200,7 @@ async function freshIpSweep() {
  for (let index = 1; index <= COUNT; index++) {
   const oldIp = initialIps.get(index);
   const container = containerName(index);
-  const at = await enqueueRestart(async () => {
+  let at = await enqueueRestart(async () => {
    const started = now();
    if (!rekeyable.get(index)) {
     log(`#${index} full reset (t2) — MASQUE node, plain restart of ${container} (registration kept)`);
@@ -1120,22 +1214,46 @@ async function freshIpSweep() {
    return started;
   });
 
-  // Poll for a fresh /64
+  // Poll for a working tunnel, not for a changed prefix: an egress IP plus a
+  // live WireGuard handshake is the success criterion; a new /64 is a bonus.
   const deadline = Date.now() + READY_TIMEOUT_MS;
   const oldPrefix = egressPrefix(oldIp);
   let newIp = null;
-  while (Date.now() < deadline) {
-   newIp = await getEgressIp(index);
-   if (newIp && egressPrefix(newIp) !== oldPrefix) break;
-   await sleep(3000);
-  }
+  let handshook = false;
+  let prefixChanged = false;
+  const settle = async (until) => {
+   while (true) {
+    newIp = await getEgressIp(index);
+    // MASQUE/restart-only nodes have no wg0 to handshake: an egress IP is all
+    // we can ask of them, and re-provisioning one would destroy its config.
+    handshook = rekeyable.get(index) ? await wgHandshakeOk(index) : true;
+    if (newIp && handshook) {
+     prefixChanged = egressPrefix(newIp) !== oldPrefix;
+     return true;
+    }
+    const rem = until - Date.now();
+    if (rem <= 0) return false;
+    await sleep(Math.min(3000, rem));
+   }
+  };
 
-  if (!newIp || egressPrefix(newIp) === oldPrefix) {
-   log(`#${index} fresh IP verification failed (same IP or not ready)`);
-   failedRotations.push(index);
-   continue;
+  if (!(await settle(deadline))) {
+   if (!rekeyable.get(index)) {
+    log(`#${index} tunnel did not come up (MASQUE/restart-only — skipping re-provision to preserve registration)`);
+    failedRotations.push(index);
+    continue;
+   }
+   // Escalate once for WireGuard nodes: a partial profile cannot be repaired by a restart.
+   log(`#${index} tunnel did not come up (${newIp ? "no handshake" : "no egress"}) — re-provisioning ${container}`);
+   const reprovAt = await enqueueRestart(async () => ((await reProvisionRelay(index)) ? now() : 0));
+   if (!reprovAt || !(await settle(Date.now() + READY_TIMEOUT_MS))) {
+    log(`#${index} fresh IP verification failed (${reprovAt ? "tunnel down after re-provision" : "re-provision failed"})`);
+    failedRotations.push(index);
+    continue;
+   }
+   at = reprovAt;
   }
-  log(`#${index} fresh IP verified (changed from previous egress)`);
+  log(`#${index} tunnel up${prefixChanged ? " (new /64)" : " (same /64, tunnel verified)"}`);
 
   patchRelay(state, index, { lastRotate: at, consecutiveFailures: 0, dirty: false, pendingVerify: false });
 
@@ -1154,6 +1272,11 @@ async function freshIpSweep() {
 
  // ── Phase 3: Summary and Exit ──
  log(`fresh-IP sweep complete: ${cleanRelays.length}/${COUNT} clean, ${throttledRelays.length}/${COUNT} throttled, ${failedRotations.length} failed verification`);
+ if (failedRotations.length > 0) {
+  // A pool that lost relays must not look like success to systemd or logwatch.
+  log(`degraded: relay(s) ${failedRotations.join(",")} have no working tunnel — exiting non-zero`);
+  return false;
+ }
  if (cleanRelays.length > 0) {
   log(`success: ${cleanRelays.length} relay(s) cleared rate limits on ${FRESH_IP_MODEL}`);
   return true;
@@ -2141,6 +2264,50 @@ async function pass() {
   if (seen < GLOBAL_QUOTA_GUARD && history < GLOBAL_QUOTA_GUARD) continue;
   quotaCapped.add(model);
   log(`${model} throttled on ${Math.min(Math.max(seen, history), COUNT)}/${COUNT} relays — upstream quota, skipping rotation for it this pass (fp=${PROBE_FINGERPRINT})`);
+ }
+ // A free-tier gate rejection answers every probed egress with the same
+ // retry-after while zero relays return clean 200; genuine per-egress quota
+ // either lets sibling relays return 200 or varies across egresses. Short
+ // numeric retry-after (<= 120 s) is left to classifyRelay's backoff scheduler.
+ const cleanByModel = countByModel(all, (r) => r.status === 200 && !r.serverError);
+ const retryAfterByModel = new Map();
+ for (const row of all) {
+  if (row.status !== 429) continue;
+  const raw = String(row.retryAfterRaw ?? (row.retryAfter ?? "")).trim();
+  if (!retryAfterByModel.has(row.model)) {
+   retryAfterByModel.set(row.model, {
+    n: 0,
+    values: new Set(),
+    allShortNumeric: true,
+    allNumeric: true,
+    minResetS: Infinity,
+    maxResetS: -Infinity,
+   });
+  }
+  const acc = retryAfterByModel.get(row.model);
+  acc.n += 1;
+  acc.values.add(raw);
+  if (Number.isFinite(row.retryAfter) && row.retryAfter >= 0) {
+   const probeEpochS = (Date.parse(row.tUtc) || Date.now()) / 1000;
+   const resetS = probeEpochS + row.retryAfter;
+   if (resetS < acc.minResetS) acc.minResetS = resetS;
+   if (resetS > acc.maxResetS) acc.maxResetS = resetS;
+   if (row.retryAfter > 120) acc.allShortNumeric = false;
+  } else {
+   acc.allShortNumeric = false;
+   acc.allNumeric = false;
+  }
+ }
+ for (const [model, acc] of retryAfterByModel) {
+  if (quotaCapped.has(model)) continue;
+  if ((cleanByModel.get(model) ?? 0) > 0) continue;
+  if (acc.n < 3 || acc.values.has("") || acc.allShortNumeric) continue;
+  const exactMatch = acc.values.size === 1;
+  const alignedCountdown = acc.allNumeric && (acc.maxResetS - acc.minResetS) <= 2;
+  if (!exactMatch && !alignedCountdown) continue;
+  quotaCapped.add(model);
+  const val = [...acc.values][0];
+  log(`${model}: ${acc.n} relay(s) answered 429 with an identical retry-after (${val}) and 0 clean — probe refused by the upstream gate, not per-egress quota; skipping rotation this pass (fp=${PROBE_FINGERPRINT})`);
  }
  const serverErrCapped = new Set();
  for (const [model, n] of observedSe) {
