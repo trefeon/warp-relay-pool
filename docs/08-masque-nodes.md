@@ -4,11 +4,40 @@ Optional second node engine. Default deployments are unchanged: `warp-lite`
 (WireGuard + microsocks) stays the default and its generated
 `docker-compose.yml` is byte-identical.
 
-Use this engine when WireGuard cannot establish but TCP/443 to Cloudflare
-works — e.g. a host behind a TSPU-style path where UDP/2408 is dropped. The
-symptom is unambiguous: every `warp-N` container reports healthy, `warp=off`
-in its trace, and 0/N nodes carry traffic, while `curl https://1.1.1.1` on
-the same host succeeds.
+Transport choice is a symptom → probe → engine decision, not a single rule:
+either side of the path can be filtered, and the same symptom (healthy
+containers, `warp=off`, no traffic) comes from either direction.
+
+| what you observe | probe | engine |
+|---|---|---|
+| tunnel up, traffic flows | `wg show wg0 latest-handshakes` recent, trace `warp=on` | `warp-lite` (default) |
+| WireGuard never establishes, TCP/443 works | `warp=off` on `warp-lite`, plain `curl https://1.1.1.1` succeeds | `microwarp` (this doc) |
+| 443/QUIC interfered with, UDP/2408 passes | `microwarp` node healthy but `warp=off` and 0/N carry traffic, while a `warp-lite` node handshakes in seconds | stay on `warp-lite` |
+
+`warp=off` means different things per engine: on `warp-lite` the WireGuard
+tunnel never came up (UDP/2408 dropped or endpoint blocked); on `microwarp`
+the usque session never completed (QUIC/443 interfered with). Measure the
+other transport before switching — the third row is a real path where the
+MASQUE engine is the one that never reaches an egress.
+
+## Quota is scoped to the egress `/64`, not to the relay count
+
+The free-tier bucket follows the egress address, so capacity is the number
+of **distinct `/64` prefixes**, not the number of relays. Measured on a
+10-relay pool: 10 relays spanned 6 distinct `/64`s — a ~6× multiplier, not
+10×. Count prefixes before scaling the pool or switching engines:
+
+```bash
+for p in $(seq 3101 3110); do curl -s -m 10 http://127.0.0.1:$p/ | grep -E '^ip='; done \
+  | cut -d= -f2 | awk -F: 'NF>=4 {print $1":"$2":"$3":"$4; next} {print}' | sort -u | wc -l
+```
+
+Re-keying a node inside the registration window (`--fresh-ip-sweep` on the
+whole pool) can also return the same `/64`, so a sweep is not a reliable way
+to gain prefixes.
+
+See `04-operations-keep-cold.md` for the rate-limit hazard of a full-pool
+sweep and for the handshake verification a reset needs.
 
 ## What changes
 
