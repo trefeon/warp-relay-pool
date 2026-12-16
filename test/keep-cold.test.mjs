@@ -25,7 +25,7 @@ const PORT_MAX = 26999;
 const PORT_BLOCK = 32;
 // Behaviour scenarios that bind relays: keep this in step with the tests below
 // so the random start always leaves room for every block.
-const SCENARIO_BLOCKS = 45;
+const SCENARIO_BLOCKS = 62;
 let nextBlock = PORT_MIN
  + Math.floor(Math.random() * Math.max(1, PORT_MAX - PORT_MIN + 1 - PORT_BLOCK * SCENARIO_BLOCKS));
 
@@ -50,17 +50,45 @@ const args = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_DOCKER_LOG, args.join(" ") + "\\n");
 
 const restartStateFile = (process.env.FAKE_DOCKER_LOG || "") + ".restarts.json";
-function getRestarts() {
-  try { return JSON.parse(fs.readFileSync(restartStateFile, "utf8")); } catch { return {}; }
+const reprovStateFile = (process.env.FAKE_DOCKER_LOG || "") + ".reprov.json";
+function readJson(p) {
+  try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return {}; }
 }
+function getRestarts() { return readJson(restartStateFile); }
 function recordRestart(c) {
   const s = getRestarts();
   s[c] = (s[c] || 0) + 1;
   fs.writeFileSync(restartStateFile, JSON.stringify(s));
 }
+function getReprov() { return readJson(reprovStateFile); }
+function recordReprov(svc) {
+  const s = getReprov();
+  s[svc] = (s[svc] || 0) + 1;
+  fs.writeFileSync(reprovStateFile, JSON.stringify(s));
+}
 
 if (args[0] === "restart") {
   recordRestart(args[1]);
+} else if (args[0] === "inspect") {
+  const container = args[args.length - 1];
+  const idx = container.replace(/^.*-/, "");
+  const project = process.env.FAKE_DOCKER_COMPOSE_PROJECT ?? "warp-relay-pool";
+  const mount = process.env.FAKE_DOCKER_MOUNT_SPEC ?? \`volume:\${project}_warp-data-\${idx}\`;
+  process.stdout.write(\`\${project}\\twarp-\${idx}\\t/tmp/pool\\t/tmp/pool/docker-compose.yml\\t\${mount}\\n\`);
+  process.exit(0);
+} else if (args[0] === "volume" && args[1] === "rm") {
+  if (process.env.FAKE_DOCKER_FAIL_VOLUME_RM === "1") {
+    process.stderr.write("Error: volume in use\\n");
+    process.exit(1);
+  }
+  process.exit(0);
+} else if (args[0] === "compose") {
+  const upIdx = args.indexOf("up");
+  if (upIdx >= 0) {
+    const svc = args[args.length - 1];
+    recordReprov(svc);
+  }
+  process.exit(0);
 } else if (args[0] === "exec") {
   const container = args[1];
   const subcmd = args[2];
@@ -70,8 +98,24 @@ if (args[0] === "restart") {
       process.exit(1);
     }
     process.exit(0);
+  } else if (subcmd === "wg" && args[3] === "show" && args[4] === "wg0" && args[5] === "latest-handshakes") {
+    const idx = container.replace(/^.*-/, "");
+    const alwaysDead = (process.env.FAKE_DOCKER_NO_HANDSHAKE || "").split(",").filter(Boolean);
+    const deadUntilReprov = (process.env.FAKE_DOCKER_NO_HANDSHAKE_UNTIL_REPROV || "").split(",").filter(Boolean);
+    const reprovCount = getReprov()[\`warp-\${idx}\`] || 0;
+    if (alwaysDead.includes(container) || (deadUntilReprov.includes(container) && reprovCount === 0)) {
+      process.stdout.write("fakePeerPubKey=\\t0\\n");
+      process.exit(0);
+    }
+    process.stdout.write("fakePeerPubKey=\\t1700000000\\n");
+    process.exit(0);
   } else if (subcmd === "curl") {
     const restarts = getRestarts()[container] || 0;
+    const noEgressAfter = (process.env.FAKE_DOCKER_NO_EGRESS_AFTER_RESTART || "").split(",").filter(Boolean);
+    if (restarts > 0 && noEgressAfter.includes(container)) {
+      process.stdout.write("ip=198.51.100.1\\nwarp=off\\n");
+      process.exit(0);
+    }
     const sticky = Number(process.env.FAKE_DOCKER_STICKY_RESTARTS || 0);
     const prefixSticky = Number(process.env.FAKE_DOCKER_PREFIX_STICKY || 0);
     const effective = restarts > sticky ? restarts : 0;
@@ -583,7 +627,9 @@ test("--fresh-ip-sweep succeeds when at least one relay clears on the target mod
  assert.ok(lines.some((l) => l.startsWith("restart warp-relay-warp-1")), "warp-1 restart recorded");
  assert.ok(lines.some((l) => l.startsWith("exec warp-relay-warp-2 rm -f /etc/wireguard/wg0.conf")), "warp-2 rm wg0.conf recorded");
  assert.ok(lines.some((l) => l.startsWith("restart warp-relay-warp-2")), "warp-2 restart recorded");
- assert.match(r.stdout, /fresh IP verified/i);
+ assert.ok(lines.some((l) => l === "exec warp-relay-warp-1 wg show wg0 latest-handshakes"), "warp-1 handshake checked");
+ assert.match(r.stdout, /#1 tunnel up \(new \/64\)/);
+ assert.doesNotMatch(r.stdout, /2a09:/, "fresh-ip-sweep log must not emit raw egress IPs");
 });
 
 test("--fresh-ip-sweep identifies global upstream quota when all relays return 429", async () => {
@@ -1297,4 +1343,242 @@ test("--sweep escalates to tier-2 when soft restart cannot move the /64", async 
  const lines = dockerLines(sc);
  assert.ok(lines.some((l) => l.includes("rm -f /etc/wireguard/wg0.conf")), "escalated to tier-2");
  assert.match(r.stdout, /escalating to a full reset/);
+});
+
+// ── case 14: --fresh-ip-sweep handshake verification & escalation ─────
+test("--fresh-ip-sweep accepts unchanged /64 when WireGuard handshake is live", async () => {
+ const sc = newScenario({ count: 2 });
+ await startRelays(sc);
+ const r = await runOnce(
+  sc,
+  {
+   ROTATE_SPACING_MS: "0",
+   READY_TIMEOUT_MS: "1000",
+   FAKE_DOCKER_STICKY_RESTARTS: "1",
+  },
+  ["--fresh-ip-sweep"],
+ );
+ assert.equal(r.code, 0, r.stdout + r.stderr);
+ assert.match(r.stdout, /#1 tunnel up \(same \/64, tunnel verified\)/);
+ assert.match(r.stdout, /#2 tunnel up \(same \/64, tunnel verified\)/);
+ const lines = dockerLines(sc);
+ assert.ok(!lines.some((l) => l.startsWith("compose ")), "no re-provision when tunnel is verified");
+});
+
+test("--fresh-ip-sweep escalates WireGuard node without handshake to volume re-provision using discovered project", async () => {
+ const sc = newScenario({ count: 2 });
+ await startRelays(sc);
+ const r = await runOnce(
+  sc,
+  {
+   ROTATE_SPACING_MS: "0",
+   READY_TIMEOUT_MS: "100",
+   FAKE_DOCKER_NO_HANDSHAKE_UNTIL_REPROV: "warp-relay-warp-2",
+   FAKE_DOCKER_COMPOSE_PROJECT: "custom-pool",
+  },
+  ["--fresh-ip-sweep"],
+ );
+ assert.equal(r.code, 0, r.stdout + r.stderr);
+ const lines = dockerLines(sc);
+ assert.ok(lines.some((l) => l.startsWith("inspect ") && l.endsWith("warp-relay-warp-2")), "inspected container before re-provision");
+ assert.ok(lines.some((l) => l.includes("compose -p custom-pool") && l.includes("rm -sf warp-2")), "removed warp-2 with discovered project");
+ assert.ok(lines.some((l) => l === "volume rm custom-pool_warp-data-2"), "removed discovered warp-data-2 volume");
+ assert.ok(lines.some((l) => l.includes("compose -p custom-pool") && l.includes("up -d warp-2")), "recreated warp-2");
+ assert.match(r.stdout, /#2 tunnel did not come up \(no handshake\) — re-provisioning warp-relay-warp-2/);
+ assert.match(r.stdout, /#2 tunnel up /);
+});
+
+test("--fresh-ip-sweep exits 1 (degraded) when a relay stays without a working tunnel even if another relay is clean", async () => {
+ const sc = newScenario({ count: 2 });
+ await startRelays(sc);
+ const r = await runOnce(
+  sc,
+  {
+   ROTATE_SPACING_MS: "0",
+   READY_TIMEOUT_MS: "100",
+   FAKE_DOCKER_NO_HANDSHAKE: "warp-relay-warp-2",
+  },
+  ["--fresh-ip-sweep"],
+ );
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ assert.match(r.stdout, /fresh-IP sweep complete: 1\/2 clean, 0\/2 throttled, 1 failed verification/);
+ assert.match(r.stdout, /degraded: relay\(s\) 2 have no working tunnel — exiting non-zero/);
+});
+
+test("--fresh-ip-sweep fails closed on re-provision when compose project label is missing", async () => {
+ const sc = newScenario({ count: 1 });
+ await startRelays(sc);
+ const r = await runOnce(
+  sc,
+  {
+   ROTATE_SPACING_MS: "0",
+   READY_TIMEOUT_MS: "100",
+   FAKE_DOCKER_NO_HANDSHAKE: "warp-relay-warp-1",
+   FAKE_DOCKER_COMPOSE_PROJECT: "",
+  },
+  ["--fresh-ip-sweep"],
+ );
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ const lines = dockerLines(sc);
+ assert.ok(!lines.some((l) => l.startsWith("compose ")), "did not run compose rm/up without project label");
+ assert.ok(!lines.some((l) => l.startsWith("volume rm")), "did not run volume rm without project label");
+ assert.match(r.stdout, /#1 re-provision refused: missing or unexpected compose labels/);
+});
+
+test("--fresh-ip-sweep fails closed on re-provision when /etc/wireguard is not a warp-data-N volume", async () => {
+ const sc = newScenario({ count: 1 });
+ await startRelays(sc);
+ const r = await runOnce(
+  sc,
+  {
+   ROTATE_SPACING_MS: "0",
+   READY_TIMEOUT_MS: "100",
+   FAKE_DOCKER_NO_HANDSHAKE: "warp-relay-warp-1",
+   FAKE_DOCKER_MOUNT_SPEC: "bind:",
+  },
+  ["--fresh-ip-sweep"],
+ );
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ const lines = dockerLines(sc);
+ assert.ok(!lines.some((l) => l.startsWith("compose ")), "did not run compose rm/up on non-volume mount");
+ assert.ok(!lines.some((l) => l.startsWith("volume rm")), "did not run volume rm on non-volume mount");
+ assert.match(r.stdout, /#1 re-provision refused: \/etc\/wireguard on warp-relay-warp-1 is not a warp-data-1 volume/);
+ assert.match(r.stdout, /degraded: relay\(s\) 1 have no working tunnel/);
+});
+
+test("--fresh-ip-sweep recovers container with compose up -d if volume rm fails during re-provision", async () => {
+ const sc = newScenario({ count: 1 });
+ await startRelays(sc);
+ const r = await runOnce(
+  sc,
+  {
+   ROTATE_SPACING_MS: "0",
+   READY_TIMEOUT_MS: "100",
+   FAKE_DOCKER_NO_HANDSHAKE: "warp-relay-warp-1",
+   FAKE_DOCKER_FAIL_VOLUME_RM: "1",
+  },
+  ["--fresh-ip-sweep"],
+ );
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ const lines = dockerLines(sc);
+ assert.ok(lines.some((l) => l.includes("rm -sf warp-1")), "removed warp-1 before volume rm");
+ assert.ok(lines.some((l) => l === "volume rm warp-relay-pool_warp-data-1"), "attempted volume rm");
+ assert.ok(lines.some((l) => l.includes("up -d warp-1")), "recovered warp-1 after failed volume rm");
+ assert.match(r.stdout, /#1 re-provision failed removing volume warp-relay-pool_warp-data-1/);
+});
+
+test("--fresh-ip-sweep never probes wg0 or re-provisions a MASQUE node even when its egress fails to return", async () => {
+ const sc = newScenario({ count: 2 });
+ await startRelays(sc);
+ const r = await runOnce(
+  sc,
+  {
+   ROTATE_SPACING_MS: "0",
+   READY_TIMEOUT_MS: "100",
+   FAKE_DOCKER_MISSING_WG0: "warp-relay-warp-2",
+   FAKE_DOCKER_NO_EGRESS_AFTER_RESTART: "warp-relay-warp-2",
+  },
+  ["--fresh-ip-sweep"],
+ );
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ const lines = dockerLines(sc);
+ assert.ok(!lines.some((l) => l.startsWith("exec warp-relay-warp-2 wg ")), "never ran wg show on MASQUE node");
+ assert.ok(!lines.some((l) => l.startsWith("compose ")), "never ran compose rm/up on MASQUE node");
+ assert.ok(!lines.some((l) => l.startsWith("volume rm")), "never dropped volume for MASQUE node");
+ assert.match(r.stdout, /#2 tunnel did not come up \(MASQUE\/restart-only — skipping re-provision to preserve registration\)/);
+ assert.match(r.stdout, /degraded: relay\(s\) 2 have no working tunnel/);
+});
+
+// ── case 15: identical retry-after gate-rejection guard ─────────────
+test("pass skips rotation when >=3 relays answer 429 with identical retry-after and 0 relays are clean", async () => {
+ // Demand-driven pass on a 10-relay pool: 3 dirty relays probed, all 3 return
+ // 429 with the exact same retry-after (below GLOBAL_QUOTA_GUARD=9) and 0 clean.
+ const sc = newScenario({
+  count: 10,
+  throttle: {
+   1: { "model-a": { status: 429, retryAfter: 43200 } },
+   2: { "model-a": { status: 429, retryAfter: 43200 } },
+   3: { "model-a": { status: 429, retryAfter: 43200 } },
+  },
+ });
+ await startRelays(sc);
+ const nowMs = Date.now();
+ const seeded = {};
+ for (let i = 1; i <= 10; i++) {
+  seeded[i] = i <= 3
+   ? entry({ dirty: true, probeAfter: nowMs - 1000 })
+   : entry({ dirty: false, lastProbe: nowMs - 1000, lastClean: nowMs - 1000 });
+ }
+ writeStateFile(sc, seeded);
+ const r = await runOnce(sc, { GLOBAL_QUOTA_GUARD: "9", PROBE_AUDIT_SAMPLE: "0" });
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ assert.deepEqual(restartLines(sc), [], "gate refusal must not rotate relays");
+ assert.match(r.stdout, /model-a: 3 relay\(s\) answered 429 with an identical retry-after \(43200\) and 0 clean — probe refused by the upstream gate/);
+});
+
+test("pass does not suppress rotation on identical retry-after when sibling relays return 200", async () => {
+ const sc = newScenario({
+  count: 4,
+  throttle: {
+   2: { "model-a": { status: 429, retryAfter: 300 } },
+   3: { "model-a": { status: 429, retryAfter: 300 } },
+   4: { "model-a": { status: 429, retryAfter: 300 } },
+  },
+ });
+ await startRelays(sc);
+ const r = await runOnce(sc, { GLOBAL_QUOTA_GUARD: "9", ROTATE_SPACING_MS: "0" });
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ assert.doesNotMatch(r.stdout, /probe refused by the upstream gate/);
+ assert.equal(restartLines(sc).length, 3, "rotates the 3 throttled relays when relay 1 is clean");
+});
+
+test("pass leaves identical short numeric retry-after (<=120s) to scheduled backoff rather than quota-capping", async () => {
+ const sc = newScenario({
+  count: 10,
+  throttle: {
+   1: { "model-a": { status: 429, retryAfter: 30 } },
+   2: { "model-a": { status: 429, retryAfter: 30 } },
+   3: { "model-a": { status: 429, retryAfter: 30 } },
+  },
+ });
+ await startRelays(sc);
+ const nowMs = Date.now();
+ const seeded = {};
+ for (let i = 1; i <= 10; i++) {
+  seeded[i] = i <= 3
+   ? entry({ dirty: true, probeAfter: nowMs - 1000 })
+   : entry({ dirty: false, lastProbe: nowMs - 1000, lastClean: nowMs - 1000 });
+ }
+ writeStateFile(sc, seeded);
+ const r = await runOnce(sc, { GLOBAL_QUOTA_GUARD: "9", PROBE_AUDIT_SAMPLE: "0", RELAY_COOLDOWN_S: "1800" });
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ assert.deepEqual(restartLines(sc), [], "short retry-after still performs no restarts");
+ assert.doesNotMatch(r.stdout, /probe refused by the upstream gate/);
+ assert.match(r.stdout, /#1 retry-after 30s — scheduling, no restart/);
+ const delta = readState(sc).relays["1"].probeAfter - Date.now();
+ assert.ok(delta > 20_000 && delta < 40_000, `expected ~30s scheduled backoff, got ${delta}ms`);
+});
+
+test("pass skips rotation when >=3 relays straddle a 1s boundary on a shared countdown retry-after", async () => {
+ const sc = newScenario({
+  count: 10,
+  throttle: {
+   1: { "model-a": { status: 429, retryAfter: 43200 } },
+   2: { "model-a": { status: 429, retryAfter: 43199 } },
+   3: { "model-a": { status: 429, retryAfter: 43199 } },
+  },
+ });
+ await startRelays(sc);
+ const nowMs = Date.now();
+ const seeded = {};
+ for (let i = 1; i <= 10; i++) {
+  seeded[i] = i <= 3
+   ? entry({ dirty: true, probeAfter: nowMs - 1000 })
+   : entry({ dirty: false, lastProbe: nowMs - 1000, lastClean: nowMs - 1000 });
+ }
+ writeStateFile(sc, seeded);
+ const r = await runOnce(sc, { GLOBAL_QUOTA_GUARD: "9", PROBE_AUDIT_SAMPLE: "0" });
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ assert.deepEqual(restartLines(sc), [], "1s boundary straddle on gate countdown must not rotate relays");
+ assert.match(r.stdout, /probe refused by the upstream gate/);
 });
