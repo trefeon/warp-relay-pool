@@ -80,9 +80,12 @@ omit it for exact-origin targets when no token is configured.)
 Universal mode widens what the relay *can* reach, so narrow who can reach
 the relay:
 
-- Keep `WARP_BIND` / `INGRESS_BIND` on loopback, or bind `INGRESS_BIND`
-  to the Tailscale IP (mesh-VPN clients only). Never publish `3100+N` or
-  `10800+N` to the open internet.
+- Keep `WARP_BIND` on loopback (its default) and bind `INGRESS_BIND` to
+  loopback or the Tailscale IP (mesh-VPN clients only). Never publish
+  `3100+N` or `10800+N` to the open internet. A WSL2-hosted pool is the
+  deliberate exception: there the router must bind `0.0.0.0` for the Windows
+  client to reach it, and the WSL NAT boundary is what bounds exposure —
+  see `02-deploy.md`, "Windows / WSL2 hosts".
 - In tunnels mode the router is not host-published; each tunnel URL is a
   public capability — treat tunnel URLs as secrets once a wildcard entry
   exists, and rotate the token by regenerating (`RELAY_AUTH_TOKEN=<new>
