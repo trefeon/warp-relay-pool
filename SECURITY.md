@@ -34,19 +34,22 @@ current egress IP from the built-in health check (a request without
 `x-relay-target` returns the Cloudflare trace for that egress). Treat relay
 URLs as sensitive even though Tunnel URLs are public by construction.
 
-**Host-published ports.** Both port families bind to `127.0.0.1` by
-default: nothing is reachable from the internet unless you opt in.
+**Host-published ports.** `WARP_BIND` defaults to `127.0.0.1` (loopback only),
+while `INGRESS_BIND` defaults to `0.0.0.0` in mesh mode so WSL2 and host-side
+clients can reach the router out of the box. On a public VPS, use `setup.sh`
+(which pins `INGRESS_BIND` to your Tailscale IP), pass `INGRESS_BIND=127.0.0.1`
+or `INGRESS_BIND=<tailscale-ip>`, or run `--with-tunnels`.
 
-- `10800+N` → raw WARP SOCKS5 proxy. No allowlist — a plain egress proxy.
-  Expose deliberately with `WARP_BIND=0.0.0.0` (or an interface address)
-  at generation time; when exposed, keep it on loopback, your Tailscale
-  interface, or a trusted network — never the open internet.
-- `3100+N` → relay router (mesh-VPN ingress), published only in mesh mode;
-  `setup.sh` sets `INGRESS_BIND` to the VPS Tailscale IP. In tunnels mode
-  it is not host-published at all — tunnels reach it in-network at
-  `http://10.244.0.100:300N`.
-- Overrides: `WARP_BIND=<addr> ./generate-compose.sh N` and
-  `INGRESS_BIND=<addr> ./generate-compose.sh N` (default `127.0.0.1`).
+- `10800+N` → raw WARP SOCKS5 proxy (default bind `127.0.0.1`). No allowlist
+  — a plain egress proxy. Expose deliberately with `WARP_BIND=0.0.0.0` (or an
+  interface address) at generation time; when exposed, keep it on loopback,
+  your Tailscale interface, or a trusted network — never the open internet.
+- `3100+N` → relay router (mesh-VPN ingress, default bind `0.0.0.0`), published
+  only in mesh mode; `setup.sh` sets `INGRESS_BIND` to the VPS Tailscale IP.
+  In tunnels mode it is not host-published at all — tunnels reach it
+  in-network at `http://10.244.0.100:300N`.
+- Overrides: `WARP_BIND=<addr> ./generate-compose.sh N` (default `127.0.0.1`)
+  and `INGRESS_BIND=<addr> ./generate-compose.sh N` (default `0.0.0.0`).
   Binds are IPv4 only (an IPv6 value is rejected at generation time).
 - Interface-specific SOCKS binds (`WARP_BIND=10.0.0.5`) have no loopback
   listener: set `SOCKS_HOST=<that address>` for keep-cold's probes
