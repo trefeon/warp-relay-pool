@@ -28,8 +28,8 @@ of **distinct `/64` prefixes**, not the number of relays. Measured on a
 10×. Count prefixes before scaling the pool or switching engines:
 
 ```bash
-for p in $(seq 3101 3110); do curl -s -m 10 http://127.0.0.1:$p/ | grep -oE 'ip=[^ ]+'; done \
-  | sed 's/ip=//' | awk -F: '{print $1":"$2":"$3":"$4}' | sort -u | wc -l
+for p in $(seq 3101 3110); do curl -s -m 10 http://127.0.0.1:$p/ | grep -E '^ip='; done \
+  | cut -d= -f2 | awk -F: 'NF>=4 {print $1":"$2":"$3":"$4; next} {print}' | sort -u | wc -l
 ```
 
 Re-keying a node inside the registration window (`--fresh-ip-sweep` on the
