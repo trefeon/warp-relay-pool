@@ -149,6 +149,31 @@ node keep-cold.mjs --probe-matrix
 
 `PROBE_MATRIX_OUT` is optional; when unset, rows are still printed to stdout.
 
+## Ordered classifier (noop-checked-first)
+
+`classifyRelay` classifies everything a new egress cannot fix **before** any
+rotation is queued, and `GLOBAL_QUOTA_GUARD` counts **only** HTTP 429 — never
+`server_error` and never unexpected/auth/shape failures.
+
+| Class | Signals | keep-cold behaviour |
+| --- | --- | --- |
+| `clean` | all probes `200` without `serverError` | `markClean` immediately; no rotation state touched beyond clearing dirty flags. |
+| `transient` (re-probe same egress) | `server_error` envelope (`server_error` / `response.failed` / `failed to generate`) inside a 200 SSE head or non-429/non-502 transport status | Re-probed on the same egress first (`SERVER_ERROR_RETRY`, `SERVER_ERROR_REPROBE_MS`). Clears → clean. Sticky → rotatable tier-1 **only** (tier-2 requires pure 429), subject to `SERVER_ERROR_GUARD` incident skip. |
+| `rotate` | bare HTTP `429` (per-egress throttle) | Quota-capped models (`GLOBAL_QUOTA_GUARD` or identical `retry-after` gate-refusal guard with 0 clean relays) → left alone, still exit `1`. Numeric `retry-after ≤ 120 s` → scheduled without restart. Otherwise gated through `runRotation`, which skips hourly rotation credit if the restart kept the same `/64`. |
+| `gateway` | HTTP `502` | Rotatable tier-1 only (never escalates to tier-2). |
+| `never-rotate` (noop) | `400` / `401` / `403` / unreachable / unexpected HTTP status | **No restart, ever.** Held for `RELAY_COOLDOWN_S`. When `broken >= PROBE_BROKEN_MAX` (default `3`) with zero bare `429`s in a pass, the pass aborts all queued rotations as `probe-shape suspect`. |
+
+## Pre-change runbook (relay image / probe-fingerprint changes)
+
+Run before any relay image rebuild or `PROBE_FINGERPRINT` / probe-path change —
+a broken fingerprint reads as pool-wide 429 and a bad image takes all relay
+listeners down at once:
+
+1. **Record current versions:** `node --version`, relay image tag, `PROBE_FINGERPRINT`, and `PROBE_CHAT_PATH` / `PROBE_RESPONSES_PATH`.
+2. **Validate before applying:** run `node --check server.mjs && node --check keep-cold.mjs` and `sh -n` on any modified shell scripts; stop on any syntax or checksum mismatch.
+3. **Backup state:** copy `.keep-cold/state.json` (plus `tier2-state.json` if present) and your working `docker-compose.yml` so cooldown and rotation history can be restored.
+4. **Apply relay-only:** `docker compose build relay && docker compose up -d relay` — only the `relay` service (`server.mjs` is COPY-baked, so a bare `restart` does not pick up code changes; keep `warp-N` and `tunnel-N` untouched).
+
 ## Cost control
 
 An inference probe is itself traffic that can trip the throttle it is looking

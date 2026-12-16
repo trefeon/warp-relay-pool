@@ -22,10 +22,10 @@ const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 // reuses one.
 const PORT_MIN = 25000;
 const PORT_MAX = 26999;
-const PORT_BLOCK = 32;
+const PORT_BLOCK = 24;
 // Behaviour scenarios that bind relays: keep this in step with the tests below
 // so the random start always leaves room for every block.
-const SCENARIO_BLOCKS = 62;
+const SCENARIO_BLOCKS = 68;
 let nextBlock = PORT_MIN
  + Math.floor(Math.random() * Math.max(1, PORT_MAX - PORT_MIN + 1 - PORT_BLOCK * SCENARIO_BLOCKS));
 
@@ -364,13 +364,31 @@ test("clean 20-relay pool with state probes only the audit sample", async () => 
  seedCleanState(sc, 0);
  const r = await runOnce(sc, { PROBE_AUDIT_SAMPLE: "2" });
  assert.equal(r.code, 0, r.stdout + r.stderr);
- assert.deepEqual(touchedRelays(sc), [1, 2]);
+ assert.equal(touchedRelays(sc).length, 2);
  assert.deepEqual(restartLines(sc), []);
  assert.match(r.stdout, /probing 2 of 20 relay\(s\) x 1 model\(s\)/);
- assert.match(r.stdout, /audit sample: #1 #2/);
+ assert.match(r.stdout, /audit sample:( #\d+){2}/);
  assert.match(r.stdout, /clean 20\/20 relay\(s\)/);
  assert.match(r.stdout, /pool is cold/);
  assert.ok(stdoutLines(r).length <= 10, `stdout had ${stdoutLines(r).length} lines:\n${r.stdout}`);
+});
+
+test("audit sample keeps its size but varies order across passes", async () => {
+ const sc = newScenario({ count: 20 });
+ await startRelays(sc);
+ seedCleanState(sc, 0);
+ const orders = [];
+ for (let pass = 0; pass < 4; pass++) {
+  const r = await runOnce(sc, { PROBE_AUDIT_SAMPLE: "2" });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  const m = r.stdout.match(/audit sample:((?: #\d+)+)/);
+  assert.ok(m, `pass ${pass}: no audit sample line:\n${r.stdout}`);
+  const picks = m[1].trim().split(" ").sort();
+  assert.equal(picks.length, 2, `pass ${pass}: sample size changed: ${m[1]}`);
+  assert.equal(new Set(picks).size, 2, `pass ${pass}: relay probed twice in one pass: ${m[1]}`);
+  orders.push(picks.join(" "));
+ }
+ assert.ok(new Set(orders).size > 1, `audit order never varied across 4 passes: ${orders.join(" | ")}`);
 });
 
 // ── case 2 + 3: one throttle, exactly one restart, then held ─────────
@@ -523,7 +541,9 @@ test("a live 429 signal rotates the named relay without probing it", async () =>
  assert.deepEqual(restartLines(sc), ["restart warp-relay-warp-12"]);
  assert.equal(requests(sc, 12), 0, "the signalled relay must not be probed");
  assert.deepEqual(JSON.parse(fs.readFileSync(sc.signalFile, "utf8")), { signals: [] });
- assert.match(r.stdout, /audit sample: #2 #3/);
+ const m = r.stdout.match(/audit sample:((?: #\d+)+)/);
+ assert.ok(m && m[1].trim().split(" ").length === 2, `expected 2-relay audit sample:\n${r.stdout}`);
+ assert.ok(!m[1].includes("#12"), "signalled relay must not appear in the audit sample");
  assert.match(r.stdout, /pool is not cold: 1 relay\(s\) held or throttled/);
 });
 
@@ -1581,4 +1601,54 @@ test("pass skips rotation when >=3 relays straddle a 1s boundary on a shared cou
  assert.equal(r.code, 1, r.stdout + r.stderr);
  assert.deepEqual(restartLines(sc), [], "1s boundary straddle on gate countdown must not rotate relays");
  assert.match(r.stdout, /probe refused by the upstream gate/);
+});
+
+// ── case 16: suspect-shape abort & same-/64 no-rotation credit ──────
+test("a pass with only shape failures queues zero restarts and logs the suspect-shape abort", async () => {
+ const sc = newScenario({
+  count: 4,
+  throttle: {
+   1: { "model-a": { status: 403 } },
+   2: { "model-a": { status: 401 } },
+   3: { "model-a": { status: 400 } },
+  },
+ });
+ await startRelays(sc);
+ const r = await runOnce(sc);
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ assert.deepEqual(restartLines(sc), []);
+ assert.match(r.stdout, /probe-shape suspect, zero rotations queued/);
+ assert.doesNotMatch(r.stdout, /upstream quota/);
+ assert.match(r.stdout, /pool is not cold/);
+});
+
+test("shape failures mixed with a 429 still follow the existing gate (no abort)", async () => {
+ const sc = newScenario({
+  count: 4,
+  throttle: {
+   1: { "model-a": { status: 403 } },
+   2: { "model-a": { status: 401 } },
+   3: { "model-a": { status: 400 } },
+   4: { "model-a": { status: 429 } },
+  },
+ });
+ await startRelays(sc);
+ const r = await runOnce(sc);
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ assert.doesNotMatch(r.stdout, /probe-shape suspect/);
+ assert.deepEqual(restartLines(sc), ["restart warp-relay-warp-4"]);
+});
+
+test("runRotation does not consume hourly rotation credit when restart keeps the same /64", async () => {
+ const sc = newScenario({ count: 2, throttle: { 1: { "model-a": { status: 429 } } } });
+ await startRelays(sc);
+ const r = await runOnce(sc, { FAKE_DOCKER_STICKY_RESTARTS: "1", ROTATE_SPACING_MS: "0" });
+ assert.equal(r.code, 1, r.stdout + r.stderr);
+ assert.deepEqual(restartLines(sc), ["restart warp-relay-warp-1"]);
+ assert.match(r.stdout, /#1 same-\/64 no-rotation — cooldown escalated, no rotation credit consumed/);
+ assert.doesNotMatch(r.stdout, /2a09:/, "same-/64 log must not leak raw egress prefix");
+ const st = readState(sc).relays["1"];
+ assert.deepEqual(st.rotations, [], "no rotation credit consumed when /64 did not change");
+ assert.equal(st.consecutiveFailures, 1, "consecutiveFailures still incremented for tier-2 escalation");
+ assert.ok(st.lastRotate > 0, "lastRotate updated so EGRESS_SETTLE_S is honoured");
 });

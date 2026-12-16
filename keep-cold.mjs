@@ -19,7 +19,7 @@
  *   - relays a restart is still waiting to verify (pendingVerify, once the
  *     EGRESS_SETTLE_S window after that restart has elapsed),
  *   - relays still marked dirty whose probeAfter timer expired,
- *   - a round-robin audit sample of PROBE_AUDIT_SAMPLE clean relays, so a
+ *   - a shuffled audit sample of PROBE_AUDIT_SAMPLE clean relays, so a
  *     silent per-egress throttle is still discovered,
  *   - relays named by live traffic signals (LIVE_SIGNALS=1, written by
  *     server.mjs), which are rotated without any inference probe at all.
@@ -411,6 +411,7 @@ const RESPONSES_MODELS = new Set(
 );
 const FRESH_IP_MODEL = process.env.FRESH_IP_MODEL ?? PROBE_MODELS[0];
 const MAX_RESET_ATTEMPTS = envInt("MAX_RESET_ATTEMPTS", 10, { min: 1, max: 50 });
+const MAX_RESET_MINUTES_PER_RELAY = envInt("MAX_RESET_MINUTES_PER_RELAY", 5, { min: 1, max: 120 });
 // A 429 whose retry-after outlasts any useful rotation window (observed
 // ~85000s = upstream free-tier quota counting down to 00:00 UTC) will 429
 // again on the next fresh egress, so rotating past it only churns the
@@ -423,6 +424,10 @@ const RETRY_AFTER_GIVE_UP_S = envInt("RETRY_AFTER_GIVE_UP_S", 900, { min: 0 });
 const EGRESS_TRACE_SOCKS_PORT = envInt("EGRESS_TRACE_SOCKS_PORT", 1080, { min: 0, max: 65535 });
 const SOFT_ROTATIONS_BEFORE_TIER2 = envInt("SOFT_ROTATIONS_BEFORE_TIER2", 1, { min: 1, max: 50 });
 const GLOBAL_QUOTA_GUARD = Math.min(envInt("GLOBAL_QUOTA_GUARD", Math.max(8, COUNT - 1), { min: 1 }), COUNT);
+// Suspect-shape abort: this many non-429 probe failures (transport, unexpected
+// status, or shape refusal) with zero bare 429s means the probe itself is
+// suspect, so the pass queues no rotations.
+const PROBE_BROKEN_MAX = envInt("PROBE_BROKEN_MAX", 3, { min: 1 });
 const MAX_POOL_REGISTRATIONS_PER_HOUR = envInt("MAX_POOL_REGISTRATIONS_PER_HOUR", 60, { min: 1, max: 200 });
 const SPEED_MODEL = process.env.SPEED_MODEL ?? "nvidia/nemotron-3.5-lightning:free";
 const SLOW_THRESHOLD_MS = envInt("SLOW_THRESHOLD_MS", 0);
@@ -1386,7 +1391,12 @@ async function resetRelayUntilClean(index, models, state) {
  // no registration, so they never escalate and never consume the budget.
  const rekeyable = await hasWireGuardConfig(index);
  let streak = 0;
+ const relayDeadline = Date.now() + MAX_RESET_MINUTES_PER_RELAY * 60_000;
  for (let attempt = 1; attempt <= MAX_RESET_ATTEMPTS; attempt++) {
+  if (Date.now() >= relayDeadline) {
+   log(`#${index} hunt-cap minutes (${MAX_RESET_MINUTES_PER_RELAY}m, ${attempt - 1} attempts) — leaving for next pass`);
+   break;
+  }
   let tier = streak >= SOFT_ROTATIONS_BEFORE_TIER2 ? 2 : 1;
   if (tier === 2 && !rekeyable) tier = 1;
   if (tier === 2 && !tier2Allowed(index)) {
@@ -1489,7 +1499,7 @@ async function resetRelayUntilClean(index, models, state) {
   return false;
  }
  patchRelay(state, index, { dirty: true, lastProbe: now(), probeAfter: now() + RELAY_COOLDOWN_S * 1000 });
- log(`#${index} still rate-limited after ${MAX_RESET_ATTEMPTS} rotation attempt(s)`);
+ log(`#${index} hunt-cap attempts (${MAX_RESET_ATTEMPTS} rotation attempt(s)) — leaving for next pass`);
  return false;
 }
 
@@ -1674,12 +1684,19 @@ async function resetUntilClean() {
  // runs out; a multi-hour retry-after applies to the address being abandoned,
  // never to the pool, so it never halts the loop.
  const softStreak = new Map();
+ const timeCapped = new Set();
+ const relayDeadlines = new Map(pending.map((i) => [i, Date.now() + MAX_RESET_MINUTES_PER_RELAY * 60_000]));
  // (parked relays are tracked by the `parked` set declared before the baseline)
  for (let attempt = 1; attempt <= MAX_RESET_ATTEMPTS && pending.length > 0; attempt++) {
   log(`round ${attempt}/${MAX_RESET_ATTEMPTS}: rotating ${pending.length} rate-limited relay(s)...`);
   const nextPending = [];
 
   for (const index of pending) {
+   if (Date.now() >= (relayDeadlines.get(index) ?? Infinity)) {
+    log(`#${index} hunt-cap minutes (${MAX_RESET_MINUTES_PER_RELAY}m) — leaving for next pass`);
+    timeCapped.add(index);
+    continue;
+   }
    const oldIp = await getEgressIp(index);
    const streak = softStreak.get(index) ?? 0;
    let tier = streak >= SOFT_ROTATIONS_BEFORE_TIER2 ? 2 : 1;
@@ -1774,9 +1791,10 @@ async function resetUntilClean() {
  }
 
  // ── Summary & Exit ──
- const totalClean = COUNT - pending.length - unusable.size - parked.size;
- log(`smart reset finished: ${totalClean}/${COUNT} relays clean, ${pending.length + parked.size} still rate-limited, ${unusable.size} not resettable`);
- if (pending.length === 0 && unusable.size === 0 && parked.size === 0) {
+ const stillLimitedCount = pending.length + timeCapped.size + parked.size;
+ const totalClean = COUNT - stillLimitedCount - unusable.size;
+ log(`smart reset finished: ${totalClean}/${COUNT} relays clean, ${stillLimitedCount} still rate-limited, ${unusable.size} not resettable`);
+ if (pending.length === 0 && timeCapped.size === 0 && unusable.size === 0 && parked.size === 0) {
   log(`success: all relays streaming 200 OK (all clean) on ${targetModel} — reset complete`);
   return true;
  }
@@ -1869,6 +1887,9 @@ function gate(entry, at) {
  */
 async function runRotation(job, state, dirty) {
  const container = containerName(job.index);
+ // Fresh-/64 check: a restart that keeps the same /64 changed nothing, so it
+ // escalates cooldown without spending hourly rotation budget credit.
+ const oldPrefix = egressPrefix(await getEgressIp(job.index));
  const at = await enqueueRestart(async () => {
   const started = now();
   if (job.tier2) {
@@ -1907,6 +1928,10 @@ async function runRotation(job, state, dirty) {
   return started;
  });
  const entry = relayEntry(state, job.index);
+ // Post-restart trace compare: only a proven same-/64 skips rotation credit.
+ // An unreadable trace (null on either side) falls through to the normal path.
+ const newPrefix = egressPrefix(await getEgressIp(job.index));
+ const samePrefix = Boolean(oldPrefix && newPrefix && newPrefix === oldPrefix);
  const patch = {
   lastRotate: at,
   dirty: true,
@@ -1914,24 +1939,57 @@ async function runRotation(job, state, dirty) {
   lastProbe: at,
   probeAfter: at + EGRESS_SETTLE_S * 1000,
   cooldownUntil: at + effectiveCooldown(job.n),
-  rotations: [...entry.rotations, at],
   consecutiveFailures: job.n,
  };
+ if (!samePrefix) patch.rotations = [...entry.rotations, at];
  if (job.model) patch.last429 = { model: job.model, ts: at };
  patchRelay(state, job.index, patch);
  dirty.add(job.index);
+ if (samePrefix) {
+  log(`#${job.index} same-/64 no-rotation — cooldown escalated, no rotation credit consumed`);
+ }
+}
+
+// Max probe slots any single relay may occupy in one pass.
+const AUDIT_MAX_PROBES_PER_RELAY = 2;
+
+// mulberry32 — tiny seeded PRNG (no new deps). Seed varies per pass so audit
+// order differs while the PROBE_AUDIT_SAMPLE budget stays identical.
+function seededShuffle(arr, seed) {
+ let a = seed >>> 0;
+ for (let i = arr.length - 1; i > 0; i--) {
+  a = (a + 0x6d2b79f5) >>> 0;
+  let t = a;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  const r = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  const j = Math.floor(r * (i + 1));
+  [arr[i], arr[j]] = [arr[j], arr[i]];
+ }
+ return arr;
 }
 
 // ── Suspect selection ───────────────────────────────────────────────
 /**
  * Demand-driven suspect list: pendingVerify relays past their settle window,
- * dirty relays whose probeAfter expired, plus one round-robin audit sample of
- * clean relays. Baseline (no state yet) selects everything.
+ * dirty relays whose probeAfter expired, plus one shuffled audit sample of
+ * PROBE_AUDIT_SAMPLE clean relays. Baseline (no state yet) selects everything.
  */
 function selectSuspects(state, { baseline, excluded }) {
  const at = now();
  const selected = new Set();
  const audit = [];
+ const probesThisPass = new Map();
+ const takeSlot = (index) => {
+  const used = probesThisPass.get(index) ?? 0;
+  if (used >= AUDIT_MAX_PROBES_PER_RELAY) {
+   log(`audit: relay #${index} already has ${used} probe(s) this pass — skipping (cap ${AUDIT_MAX_PROBES_PER_RELAY})`);
+   return false;
+  }
+  probesThisPass.set(index, used + 1);
+  selected.add(index);
+  return true;
+ };
  if (baseline) {
   // A live signal already names a relay: probing it in the same pass would
   // waste a request and could race the restart it is about to get.
@@ -1942,21 +2000,28 @@ function selectSuspects(state, { baseline, excluded }) {
   if (excluded.has(i)) continue;
   const e = relayEntry(state, i);
   if (e.pendingVerify && at >= e.lastRotate + EGRESS_SETTLE_S * 1000) {
-   selected.add(i);
+   takeSlot(i);
    continue;
   }
-  if (e.dirty && at >= e.probeAfter) selected.add(i);
+  if (e.dirty && at >= e.probeAfter) takeSlot(i);
  }
  const cursor = Number.isInteger(state.auditCursor) ? state.auditCursor : 0;
- let nextCursor = cursor;
- for (let k = 1; k <= COUNT && audit.length < PROBE_AUDIT_SAMPLE; k++) {
-  const index = ((cursor + k - 1) % COUNT) + 1;
-  if (selected.has(index) || excluded.has(index)) continue;
-  const e = relayEntry(state, index);
+ const candidates = [];
+ for (let i = 1; i <= COUNT; i++) {
+  if (selected.has(i) || excluded.has(i)) continue;
+  const e = relayEntry(state, i);
   if (e.dirty || e.pendingVerify) continue;
   if (at < e.lastRotate + EGRESS_SETTLE_S * 1000) continue;
+  candidates.push(i);
+ }
+ // Shuffle per pass (wall clock mixed with saved cursor) — same sample size,
+ // varied order so a stuck cursor cannot starve the tail of the pool.
+ seededShuffle(candidates, (Date.now() ^ (cursor * 0x9e3779b1)) >>> 0);
+ let nextCursor = cursor;
+ for (const index of candidates) {
+  if (audit.length >= PROBE_AUDIT_SAMPLE) break;
+  if (!takeSlot(index)) continue;
   audit.push(index);
-  selected.add(index);
   nextCursor = index;
  }
  if (audit.length) saveAuditCursor(nextCursor);
@@ -2233,6 +2298,12 @@ async function pass() {
  });
  const all = [...probed.values()].flat();
 
+ // Broken-vs-burned tallies for the suspect-shape abort below: bare 429s are
+ // per-egress throttle (rotatable); non-200/429/502/serverError failures are
+ // transport, unexpected status, or shape refusals — never quota.
+ const burned = all.filter((r) => r.status === 429).length;
+ const broken = all.filter((r) => r.status !== 200 && r.status !== 429 && r.status !== 502 && !r.serverError).length;
+
  // Latency ranking on the speed model (200s only) — same prompt, same
  // minute, so spread here is egress quality, not upstream mood.
  const speedRows = all
@@ -2369,6 +2440,13 @@ async function pass() {
 
  if (ctx.cappedOnly.length) {
   log(`throttled only on quota-capped models (left alone): ${ctx.cappedOnly.sort((a, b) => a - b).map((i) => `#${i}`).join(" ")}`);
+ }
+
+ // Suspect-shape abort: non-429 failures with zero bare 429s mean the probe
+ // itself is failing rather than egresses being throttled — queue no rotations.
+ if (broken >= PROBE_BROKEN_MAX && burned === 0) {
+  log(`probe-shape suspect, zero rotations queued (broken=${broken} burned=${burned})`);
+  ctx.rotations.length = 0;
  }
 
  await runPool(ctx.rotations, ROTATE_CONCURRENCY, (job) => runRotation(job, state, dirty));
